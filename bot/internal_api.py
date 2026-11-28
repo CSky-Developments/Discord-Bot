@@ -1,6 +1,7 @@
 import hmac
 import math
 import re
+from datetime import datetime, timezone
 from typing import Optional
 import discord
 from aiohttp import web
@@ -15,6 +16,10 @@ def _clean_text(value: object, max_len: int) -> str:
     if not isinstance(value, str):
         return ""
     return value.strip()[:max_len]
+
+
+def _neutralize_mentions(text: str) -> str:
+    return re.sub(r"@(everyone|here)", "@\u200b\\1", text, flags=re.IGNORECASE)
 
 
 def build_commission_embed(data: dict) -> discord.Embed:
@@ -203,6 +208,137 @@ def build_payment_embed(data: dict) -> tuple[discord.Embed, str]:
     return embed, gateway_url
 
 
+def build_review_embed(data: dict) -> tuple[discord.Embed, str]:
+    raw_rating = data.get("rating")
+    if isinstance(raw_rating, bool) or not isinstance(raw_rating, (int, float)):
+        raise ValueError("Invalid rating: expected integer between 1 and 5")
+    rating = int(raw_rating)
+    if rating < 1 or rating > 5 or float(raw_rating) != rating:
+        raise ValueError("Rating must be an integer between 1 and 5")
+
+    comment = _neutralize_mentions(_clean_text(data.get("comment"), 1000))
+    if not comment:
+        comment = "No comment provided."
+    is_verified = bool(data.get("isVerified", True))
+    is_update = bool(data.get("isUpdate", False))
+    is_test = bool(data.get("isTest", False))
+
+    product = data.get("product") if isinstance(data.get("product"), dict) else {}
+    product_title = _clean_text(product.get("title"), 150) or "CSky Resource"
+    product_slug = _clean_text(product.get("slug"), 200)
+    product_url = (
+        f"https://store.csky.dev/products/{product_slug}#reviews"
+        if product_slug
+        else "https://store.csky.dev"
+    )
+    meta_parts = [
+        x
+        for x in [
+            _clean_text(product.get("category"), 60),
+            f"v{_clean_text(product.get('version'), 30)}"
+            if _clean_text(product.get("version"), 30)
+            else "",
+            _clean_text(product.get("testedEngine"), 60),
+        ]
+        if x
+    ]
+
+    user = data.get("user") if isinstance(data.get("user"), dict) else {}
+    provider = _clean_text(user.get("provider"), 40)
+    provider_id = _clean_text(user.get("providerId"), 40)
+    discord_tag = _clean_text(user.get("discordTag"), 100)
+    user_name = _clean_text(user.get("name"), 100)
+    avatar_raw = _clean_text(user.get("avatar"), 500)
+    if avatar_raw.startswith("http://") or avatar_raw.startswith("https://"):
+        avatar_url = avatar_raw
+    elif avatar_raw.startswith("/"):
+        avatar_url = f"https://store.csky.dev{avatar_raw}"
+    else:
+        avatar_url = FOOTER_ICON
+
+    # Never expose private email addresses in public review embeds
+    if provider == "discord" and re.fullmatch(r"\d{17,20}", provider_id):
+        reviewer_display = f"<@{provider_id}>" + (
+            f" ({discord_tag})" if discord_tag else ""
+        )
+    else:
+        reviewer_display = discord_tag or user_name or "Customer"
+
+    if is_verified:
+        reviewer_display += " • Verified Buyer"
+
+    stars = "★" * rating + "☆" * (5 - rating)
+    color_by_rating = {
+        5: 0xF59E0B,
+        4: 0x16A34A,
+        3: 0x1A73E8,
+        2: 0xEA580C,
+        1: 0xDC2626,
+    }
+
+    if is_test:
+        author_label = "CSky Store • Test Review"
+        title_prefix = "Test Review"
+    elif is_update:
+        author_label = "CSky Store • Review Updated"
+        title_prefix = "Updated Review"
+    else:
+        author_label = "CSky Store • Verified Customer Review"
+        title_prefix = "New Review"
+
+    quoted_lines = "\n".join(f"> {line}" for line in comment.splitlines())
+
+    embed = discord.Embed(
+        title=f"{title_prefix} — {product_title}",
+        url=product_url,
+        description=quoted_lines,
+        color=color_by_rating[rating],
+    )
+    embed.set_author(
+        name=author_label,
+        url=product_url,
+        icon_url=avatar_url,
+    )
+    embed.add_field(name="Reviewer", value=reviewer_display, inline=True)
+    embed.add_field(name="Rating", value=f"⭐ `{stars}` **({rating}/5)**", inline=True)
+
+    product_summary = f"**[{product_title}]({product_url})**"
+    if meta_parts:
+        product_summary += f"\n{' • '.join(meta_parts)}"
+
+    avg_rating = product.get("averageRating")
+    review_count = product.get("reviewCount")
+    if isinstance(avg_rating, (int, float)) and not isinstance(avg_rating, bool) and avg_rating > 0:
+        count_suffix = (
+            f" ({int(review_count)} review{'s' if int(review_count) != 1 else ''})"
+            if isinstance(review_count, (int, float))
+            and not isinstance(review_count, bool)
+            and int(review_count) > 0
+            else ""
+        )
+        product_summary += f"\nStore Average: `{float(avg_rating):.1f}/5.0`{count_suffix}"
+
+    embed.add_field(name="Product", value=product_summary, inline=False)
+
+    cover_url = _resolve_cover_url(product)
+    if cover_url:
+        embed.set_image(url=cover_url)
+
+    created_raw = _clean_text(data.get("createdAt"), 64)
+    parsed_ts = discord.utils.utcnow()
+    if created_raw:
+        try:
+            iso = created_raw[:-1] + "+00:00" if created_raw.endswith("Z") else created_raw
+            dt = datetime.fromisoformat(iso)
+            parsed_ts = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+
+    embed.set_footer(text="CSky Store • store.csky.dev", icon_url=FOOTER_ICON)
+    embed.timestamp = parsed_ts
+    return embed, product_url
+
+
 async def start_internal_api(bot: discord.Client) -> Optional[web.AppRunner]:
     async def health(_request: web.Request) -> web.Response:
         return web.json_response({"ok": True})
@@ -374,11 +510,71 @@ async def start_internal_api(bot: discord.Client) -> Optional[web.AppRunner]:
 
         return web.json_response({"ok": True, "messageIds": sent_ids})
 
+    async def handle_review(request: web.Request) -> web.Response:
+        expected_secret = Config.INTERNAL_API_SECRET
+        if not expected_secret:
+            return web.json_response(
+                {"error": "INTERNAL_API_SECRET is not configured on bot"},
+                status=503,
+            )
+
+        provided_secret = request.headers.get("x-csky-internal-secret", "")
+        if not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+
+        if not isinstance(payload, dict):
+            return web.json_response({"error": "JSON object required"}, status=400)
+
+        guild = getattr(bot, "guild_obj", None)
+        if not guild:
+            return web.json_response({"error": "Bot guild is not ready"}, status=503)
+
+        channel_id = Config.REVIEWS_CHANNEL_ID
+        if not channel_id:
+            return web.json_response(
+                {"error": "REVIEWS_CHANNEL_ID is not configured on bot"},
+                status=503,
+            )
+
+        channel = guild.get_channel(channel_id)
+        if not isinstance(channel, discord.TextChannel):
+            return web.json_response(
+                {"error": f"Reviews channel {channel_id} not found"},
+                status=500,
+            )
+
+        try:
+            embed, product_url = build_review_embed(payload)
+        except (TypeError, ValueError) as exc:
+            return web.json_response({"error": f"Invalid review payload: {exc}"}, status=400)
+
+        view = discord.ui.View()
+        view.add_item(
+            discord.ui.Button(
+                label="View Product",
+                style=discord.ButtonStyle.link,
+                url=product_url,
+            )
+        )
+
+        msg = await channel.send(
+            embed=embed,
+            view=view,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return web.json_response({"ok": True, "messageId": str(msg.id)})
+
     app = web.Application()
     app.router.add_get("/health", health)
     app.router.add_post("/internal/commission", handle_commission)
     app.router.add_post("/internal/purchase", handle_purchase)
     app.router.add_post("/internal/payment", handle_payment)
+    app.router.add_post("/internal/review", handle_review)
 
     runner = web.AppRunner(app)
     await runner.setup()

@@ -1,4 +1,5 @@
 from unittest.mock import AsyncMock, MagicMock, patch
+import aiohttp
 import discord
 import pytest
 
@@ -11,6 +12,7 @@ from bot.commands.store import (
     make_store_search_embed,
 )
 from bot.embeds import help_embeds, ticket_embeds
+from bot.internal_api import build_review_embed, start_internal_api
 from bot.ticket import buttons
 
 
@@ -122,3 +124,114 @@ async def test_buyer_sync_embed_and_role_grant(monkeypatch):
         granted = await sync_buyer_role(member)
         assert granted is True
         member.add_roles.assert_awaited_once()
+
+
+def test_build_review_embed_and_privacy():
+    payload = {
+        "rating": 5,
+        "comment": "Awesome @everyone SMP plugin!",
+        "isVerified": True,
+        "createdAt": "2026-11-18T14:23:42.948Z",
+        "user": {
+            "name": "mihaduciha",
+            "email": "private@example.com",
+            "discordTag": None,
+            "provider": "sso",
+            "providerId": None,
+        },
+        "product": {
+            "title": "ScoresSMP - Season 2: The Next Chapter",
+            "slug": "scoressmp-season-2-the-next-chapter",
+            "category": "Plugins",
+            "version": "1.1.0",
+            "testedEngine": "Paper 26.x",
+            "imageUrl": "/uploads/cover.webp",
+            "averageRating": 5.0,
+            "reviewCount": 1,
+        },
+    }
+    emb, url = build_review_embed(payload)
+    assert url == "https://store.csky.dev/products/scoressmp-season-2-the-next-chapter#reviews"
+    assert emb.title == "New Review — ScoresSMP - Season 2: The Next Chapter"
+    assert "@\u200beveryone" in emb.description
+    assert "private@example.com" not in str(emb.to_dict())
+    assert emb.fields[0].value == "mihaduciha • Verified Buyer"
+    assert "(5/5)" in emb.fields[1].value
+    assert emb.image.url == "https://store.csky.dev/uploads/cover.webp"
+
+    discord_payload = {
+        "rating": 4,
+        "comment": "Works great!",
+        "isVerified": True,
+        "isUpdate": True,
+        "user": {
+            "name": "Nova Slayer",
+            "discordTag": "novaslayeryt",
+            "provider": "discord",
+            "providerId": "1109014350380945478",
+        },
+        "product": {"title": "Trial SMP", "slug": "trial-smp"},
+    }
+    emb_up, _ = build_review_embed(discord_payload)
+    assert emb_up.title == "Updated Review — Trial SMP"
+    assert "<@1109014350380945478>" in emb_up.fields[0].value
+
+    with pytest.raises(ValueError):
+        build_review_embed({"rating": 6, "comment": "bad"})
+    with pytest.raises(ValueError):
+        build_review_embed({"rating": True, "comment": "bad"})
+
+
+@pytest.mark.asyncio
+async def test_internal_review_http_endpoint(monkeypatch):
+    from bot.config import Config
+
+    monkeypatch.setattr(Config, "INTERNAL_API_SECRET", "review-secret")
+    monkeypatch.setattr(Config, "REVIEWS_CHANNEL_ID", 1112770875859673138)
+    monkeypatch.setattr(Config, "INTERNAL_HTTP_PORT", 0)
+
+    sent_msg = MagicMock()
+    sent_msg.id = 987654321
+    reviews_ch = MagicMock(spec=discord.TextChannel)
+    reviews_ch.send = AsyncMock(return_value=sent_msg)
+
+    guild = MagicMock(spec=discord.Guild)
+    guild.get_channel.return_value = reviews_ch
+
+    bot = MagicMock(spec=discord.Client)
+    bot.guild_obj = guild
+
+    runner = await start_internal_api(bot)
+    assert runner is not None
+    try:
+        port = runner.addresses[0][1]
+        base = f"http://127.0.0.1:{port}"
+        async with aiohttp.ClientSession() as session:
+            async with session.post(f"{base}/internal/review", json={}) as resp:
+                assert resp.status == 401
+
+            async with session.post(
+                f"{base}/internal/review",
+                headers={"x-csky-internal-secret": "review-secret"},
+                json={"rating": 0, "comment": "bad rating"},
+            ) as resp:
+                assert resp.status == 400
+
+            async with session.post(
+                f"{base}/internal/review",
+                headers={"x-csky-internal-secret": "review-secret"},
+                json={
+                    "rating": 5,
+                    "comment": "Fantastic plugin!",
+                    "isVerified": True,
+                    "user": {"name": "tester", "provider": "sso"},
+                    "product": {"title": "ScoresSMP", "slug": "scores-smp"},
+                },
+            ) as resp:
+                assert resp.status == 200
+                data = await resp.json()
+                assert data == {"ok": True, "messageId": "987654321"}
+                guild.get_channel.assert_called_with(1112770875859673138)
+                reviews_ch.send.assert_awaited_once()
+    finally:
+        await runner.cleanup()
