@@ -31,12 +31,26 @@ class CSkyBot(discord.Client):
         self.message_manager: MessageManager | None = None
         self.counting_game: CountingGame | None = None
         self._internal_api_runner = None
+        self._initialized: bool = False
 
     async def setup_hook(self):
         # Configure global tree error handler
         @self.tree.error
         async def on_tree_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
             cmd_name = interaction.command.name if interaction.command else "unknown"
+            if isinstance(error, app_commands.CommandNotFound):
+                attempted = (interaction.data or {}).get("name") or cmd_name
+                BotLogger.warn(f"Stale/unknown slash command invoked: /{attempted} ({error})", True)
+                msg = "⚠️ This command is outdated or not available here. Please refresh Discord and use the server slash command."
+                try:
+                    if not interaction.response.is_done():
+                        await interaction.response.send_message(msg, ephemeral=True)
+                    else:
+                        await interaction.followup.send(msg, ephemeral=True)
+                except Exception:
+                    pass
+                return
+
             BotLogger.error(f"Command execution error for /{cmd_name}: {error}", True)
             try:
                 if not interaction.response.is_done():
@@ -45,6 +59,33 @@ class CSkyBot(discord.Client):
                     await interaction.followup.send("❌ An internal error occurred while executing this command.", ephemeral=True)
             except Exception:
                 pass
+
+    async def _sync_commands(self, guild_target: discord.Object) -> list[app_commands.AppCommand]:
+        setup_ping_command(self.tree, guild_target)
+        setup_embed_command(self.tree, guild_target)
+        setup_ticket_command(self.tree, guild_target, self.ticket_manager)
+        setup_order_command(self.tree, guild_target, self.ticket_manager)
+        setup_staffapp_command(self.tree, guild_target)
+        setup_links_command(self.tree, guild_target)
+        setup_store_command(self.tree, guild_target)
+        setup_pay_command(self.tree, guild_target)
+
+        synced = await self.tree.sync(guild=guild_target)
+
+        # Remove any legacy global slash commands so Discord clients never see duplicates like global /ping.
+        try:
+            stale_global = await self.tree.fetch_commands()
+            if stale_global:
+                self.tree.clear_commands(guild=None)
+                await self.tree.sync()
+                BotLogger.info(
+                    f"Cleared {len(stale_global)} stale global command(s): {', '.join(cmd.name for cmd in stale_global)}",
+                    False,
+                )
+        except Exception as ex:
+            BotLogger.warn(f"Failed to clear stale global commands: {ex}", False)
+
+        return synced
 
     async def on_ready(self):
         BotLogger.info("Connecting to bot and getting ready...", False)
@@ -66,6 +107,10 @@ class CSkyBot(discord.Client):
             sys.exit(1)
 
         BotLogger.info("Successfully accessed CSky Developments Servers!", False)
+
+        if self._initialized:
+            BotLogger.info("Bot reconnected to Discord gateway.", False)
+            return
 
         # Initialize Ticket Manager
         try:
@@ -100,16 +145,7 @@ class CSkyBot(discord.Client):
         BotLogger.info("Registering commands...", False)
         guild_target = discord.Object(id=Config.GUILD_ID)
         try:
-            setup_ping_command(self.tree, guild_target)
-            setup_embed_command(self.tree, guild_target)
-            setup_ticket_command(self.tree, guild_target, self.ticket_manager)
-            setup_order_command(self.tree, guild_target, self.ticket_manager)
-            setup_staffapp_command(self.tree, guild_target)
-            setup_links_command(self.tree, guild_target)
-            setup_store_command(self.tree, guild_target)
-            setup_pay_command(self.tree, guild_target)
-
-            synced = await self.tree.sync(guild=guild_target)
+            synced = await self._sync_commands(guild_target)
             BotLogger.info(f"Successfully registered {len(synced)} commands for guild {self.guild_obj.name}", False)
         except Exception as ex:
             BotLogger.error(f"Failed register command. :( Error: {ex}", False)
@@ -129,6 +165,7 @@ class CSkyBot(discord.Client):
             except Exception as ex:
                 BotLogger.error(f"Failed to start internal bot API: {ex}", False)
 
+        self._initialized = True
         BotLogger.info("CSky Development's bot is now online!", True)
 
     async def on_message(self, message: discord.Message):
