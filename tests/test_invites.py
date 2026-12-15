@@ -9,6 +9,7 @@ import pytest
 from bot.commands.invites import (
     build_claim_announcement_embed,
     make_invite_panel_embed,
+    make_invite_panel_view,
     make_invites_embed,
 )
 from bot.config import Config
@@ -181,6 +182,31 @@ def test_invite_embeds_omit_usd_conversion_formula():
         serialized = json.dumps(e.to_dict()).lower()
         assert "$" not in serialized
         assert "usd" not in serialized
+
+
+@pytest.mark.asyncio
+async def test_upgraded_invite_panel_embed_and_view():
+    products = [
+        {"title": "ScoresSMP - Season 2: The Next Chapter", "pointCost": 12},
+        {"title": "King's Crown SMP", "pointCost": 1},
+    ]
+    panel = make_invite_panel_embed(products)
+    assert panel.title == "✦ CSky Invite Rewards"
+    assert panel.color and panel.color.value == 0x1A73E8
+    assert panel.image and panel.image.url == "https://csky.dev/og-cover.png"
+    assert panel.thumbnail and panel.thumbnail.url
+    assert len(panel.fields) == 4
+    assert "ScoresSMP - Season 2: The Next Chapter" in panel.fields[1].value
+    assert "`12 pts`" in panel.fields[1].value
+    assert "`1 pt`" in panel.fields[1].value
+
+    view = make_invite_panel_view()
+    custom_ids = [getattr(c, "custom_id", None) for c in view.children]
+    urls = [getattr(c, "url", None) for c in view.children]
+    assert "csky_invite_check" in custom_ids
+    assert "csky_invite_claim" in custom_ids
+    assert "csky_invite_leaderboard" in custom_ids
+    assert "https://store.csky.dev/rewards" in urls
 
 
 @pytest.mark.asyncio
