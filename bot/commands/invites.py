@@ -216,18 +216,26 @@ def make_invites_embed(
     return embed
 
 
+def _short_reward_title(title: str) -> str:
+    clean = title.split("|")[0].strip()
+    if " - " in clean:
+        head, tail = clean.split(" - ", 1)
+        clean = f"{head.strip()} ({tail.split(':')[0].strip()})" if "season" in tail.lower() else head.strip()
+    return clean
+
+
 def make_invite_panel_embed(products: Optional[list[dict[str, Any]]] = None) -> discord.Embed:
     embed = discord.Embed(
         title="✦ CSky Invite Rewards",
         url=CSKY_REWARDS_URL,
         description=(
-            "Bring real members into **CSky Developments** to earn **Invite Points** and unlock "
-            "official Minecraft plugin licenses directly on your **[store.csky.dev](https://store.csky.dev/rewards)** account."
+            "Earn **1 Invite Point** per verified invite and unlock free plugin licenses "
+            "directly on **[store.csky.dev/rewards](https://store.csky.dev/rewards)**."
         ),
         color=0x1A73E8,
     )
     embed.set_author(
-        name="CSky Developments • Rewards Program",
+        name="CSky Developments",
         url=CSKY_REWARDS_URL,
         icon_url=FOOTER_ICON,
     )
@@ -235,47 +243,42 @@ def make_invite_panel_embed(products: Optional[list[dict[str, Any]]] = None) -> 
     embed.add_field(
         name="▸ How It Works",
         value=(
-            "**1.** Share your personal Discord invite link with friends and server owners.\n"
-            "**2.** Earn **1 Invite Point** for every verified member who joins and stays.\n"
-            "**3.** Link your Discord at **[store.csky.dev/rewards](https://store.csky.dev/rewards)** and claim with `/redeem` or below."
+            "1. Share your server invite link\n"
+            "2. Earn **1 Point** per verified member who stays\n"
+            "3. Link Discord on **[store.csky.dev/rewards](https://store.csky.dev/rewards)** & claim with `/redeem`"
         ),
         inline=False,
     )
 
     if products:
         reward_lines = [
-            f"• **{p['title']}** — `{int(p['pointCost'])} {'pt' if int(p['pointCost']) == 1 else 'pts'}`"
+            f"• **{_short_reward_title(str(p['title']))}** — `{int(p['pointCost'])} {'pt' if int(p['pointCost']) == 1 else 'pts'}`"
             for p in products[:6]
             if int(p.get("pointCost", 0)) > 0
         ]
     else:
         reward_lines = [
-            "• **ScoresSMP - Season 2** — `12 pts`",
+            "• **ScoresSMP (Season 2)** — `12 pts`",
             "• **DeckCard SMP** — `10 pts`",
-            "• **Scores SMP | Ultimate** — `6 pts`",
-            "• **LoreSMP - Hardcore War** — `4 pts`",
+            "• **Scores SMP** — `6 pts`",
+            "• **LoreSMP** — `4 pts`",
             "• **King's Crown SMP** — `1 pt`",
         ]
 
     embed.add_field(
-        name="▸ Reward Tiers",
+        name="▸ Rewards",
         value="\n".join(reward_lines),
         inline=True,
     )
     embed.add_field(
-        name="▸ Verification Rules",
+        name="▸ Rules & Commands",
         value=(
-            f"• Minimum account age: **{Config.INVITE_MIN_ACCOUNT_AGE_DAYS} days**\n"
-            "• Re-joins & self-invites blocked\n"
-            "• Leaving deducts unspent points\n"
-            "• Instant CLE v1 Store license"
+            f"• **{Config.INVITE_MIN_ACCOUNT_AGE_DAYS}+ day** accounts only\n"
+            "• Alts & re-joins blocked\n"
+            "• Leaving deducts unspent pts\n"
+            "• `/invites` • `/redeem`"
         ),
         inline=True,
-    )
-    embed.add_field(
-        name="▸ Quick Commands",
-        value="`/invites` — Check your balance   •   `/redeem` — Claim a plugin   •   `store.csky.dev/rewards`",
-        inline=False,
     )
     embed.set_image(url="https://csky.dev/og-cover.png")
     embed.set_footer(text="CSky Developments • store.csky.dev/rewards", icon_url=FOOTER_ICON)

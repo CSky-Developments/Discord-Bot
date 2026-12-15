@@ -195,8 +195,8 @@ async def test_upgraded_invite_panel_embed_and_view():
     assert panel.color and panel.color.value == 0x1A73E8
     assert panel.image and panel.image.url == "https://csky.dev/og-cover.png"
     assert panel.thumbnail and panel.thumbnail.url
-    assert len(panel.fields) == 4
-    assert "ScoresSMP - Season 2: The Next Chapter" in panel.fields[1].value
+    assert len(panel.fields) == 3
+    assert "ScoresSMP (Season 2)" in panel.fields[1].value
     assert "`12 pts`" in panel.fields[1].value
     assert "`1 pt`" in panel.fields[1].value
 
