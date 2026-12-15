@@ -216,14 +216,6 @@ def make_invites_embed(
     return embed
 
 
-def _short_reward_title(title: str) -> str:
-    clean = title.split("|")[0].strip()
-    if " - " in clean:
-        head, tail = clean.split(" - ", 1)
-        clean = f"{head.strip()} ({tail.split(':')[0].strip()})" if "season" in tail.lower() else head.strip()
-    return clean
-
-
 def make_invite_panel_embed(products: Optional[list[dict[str, Any]]] = None) -> discord.Embed:
     embed = discord.Embed(
         title="✦ CSky Invite Rewards",
@@ -249,36 +241,13 @@ def make_invite_panel_embed(products: Optional[list[dict[str, Any]]] = None) -> 
         ),
         inline=False,
     )
-
-    if products:
-        reward_lines = [
-            f"• **{_short_reward_title(str(p['title']))}** — `{int(p['pointCost'])} {'pt' if int(p['pointCost']) == 1 else 'pts'}`"
-            for p in products[:6]
-            if int(p.get("pointCost", 0)) > 0
-        ]
-    else:
-        reward_lines = [
-            "• **ScoresSMP (Season 2)** — `12 pts`",
-            "• **DeckCard SMP** — `10 pts`",
-            "• **Scores SMP** — `6 pts`",
-            "• **LoreSMP** — `4 pts`",
-            "• **King's Crown SMP** — `1 pt`",
-        ]
-
-    embed.add_field(
-        name="▸ Rewards",
-        value="\n".join(reward_lines),
-        inline=True,
-    )
     embed.add_field(
         name="▸ Rules & Commands",
         value=(
-            f"• **{Config.INVITE_MIN_ACCOUNT_AGE_DAYS}+ day** accounts only\n"
-            "• Alts & re-joins blocked\n"
-            "• Leaving deducts unspent pts\n"
-            "• `/invites` • `/redeem`"
+            f"• **{Config.INVITE_MIN_ACCOUNT_AGE_DAYS}+ day** accounts only  •  Alts & re-joins blocked  •  Leaving deducts unspent pts\n"
+            "• `/invites` — Check your balance  •  `/redeem` — Claim a plugin"
         ),
-        inline=True,
+        inline=False,
     )
     embed.set_image(url="https://csky.dev/og-cover.png")
     embed.set_footer(text="CSky Developments • store.csky.dev/rewards", icon_url=FOOTER_ICON)
@@ -810,9 +779,7 @@ def setup_invites_commands(
         if not isinstance(target_ch, discord.TextChannel):
             await interaction.response.send_message("❌ Invite rewards channel not found.", ephemeral=True)
             return
-        catalog = await fetch_store_rewards_catalog(interaction.user.id)
-        products = (catalog or {}).get("products")
-        msg = await target_ch.send(embed=make_invite_panel_embed(products), view=make_invite_panel_view())
+        msg = await target_ch.send(embed=make_invite_panel_embed(), view=make_invite_panel_view())
         await interaction.response.send_message(
             f"✅ Invite Rewards panel posted in {target_ch.mention} (`{msg.id}`).",
             ephemeral=True,
