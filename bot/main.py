@@ -18,8 +18,11 @@ from bot.commands import (
     setup_links_command,
     setup_store_command,
     setup_pay_command,
+    setup_invites_commands,
 )
 from bot.commands.buyer import sync_buyer_role
+from bot.commands.invites import handle_invite_button_interaction, post_invite_reward_log
+from bot.invites import InviteManager
 from bot.internal_api import start_internal_api
 
 class CSkyBot(discord.Client):
@@ -30,6 +33,7 @@ class CSkyBot(discord.Client):
         self.ticket_manager: TicketManager | None = None
         self.message_manager: MessageManager | None = None
         self.counting_game: CountingGame | None = None
+        self.invite_manager: InviteManager | None = None
         self._internal_api_runner = None
         self._initialized: bool = False
 
@@ -69,6 +73,8 @@ class CSkyBot(discord.Client):
         setup_links_command(self.tree, guild_target)
         setup_store_command(self.tree, guild_target)
         setup_pay_command(self.tree, guild_target)
+        if self.invite_manager is not None:
+            setup_invites_commands(self.tree, guild_target, self.invite_manager)
 
         synced = await self.tree.sync(guild=guild_target)
 
@@ -141,6 +147,15 @@ class CSkyBot(discord.Client):
             await self.close()
             sys.exit(1)
 
+        # Initialize Invite Rewards Manager
+        try:
+            self.invite_manager = InviteManager()
+            cached_invites = await self.invite_manager.refresh_cache(self.guild_obj)
+            BotLogger.info(f"Initialized InviteManager (cached {cached_invites} guild invites).", False)
+        except Exception as ex:
+            BotLogger.error(f"Failed to initialize invite manager: {ex}", False)
+            self.invite_manager = None
+
         # Register Commands
         BotLogger.info("Registering commands...", False)
         guild_target = discord.Object(id=Config.GUILD_ID)
@@ -201,6 +216,14 @@ class CSkyBot(discord.Client):
             except Exception as ex:
                 BotLogger.warn(f"Failed to update member count channel: {ex}", False)
 
+    async def on_invite_create(self, invite: discord.Invite):
+        if self.invite_manager and self.guild_obj and getattr(invite.guild, "id", None) == self.guild_obj.id:
+            self.invite_manager.on_invite_create(invite)
+
+    async def on_invite_delete(self, invite: discord.Invite):
+        if self.invite_manager and self.guild_obj and getattr(invite.guild, "id", None) == self.guild_obj.id:
+            self.invite_manager.on_invite_delete(invite)
+
     async def on_member_join(self, member: discord.Member):
         if not self.guild_obj or member.guild.id != self.guild_obj.id or member.bot:
             return
@@ -214,26 +237,103 @@ class CSkyBot(discord.Client):
         await self._update_member_count()
         await sync_buyer_role(member)
 
+        if self.invite_manager:
+            try:
+                res = await self.invite_manager.handle_member_join(member)
+                outcome = res.get("outcome")
+                inviter_id = res.get("inviter_id")
+                if outcome == "valid" and inviter_id:
+                    pts = res["balance"]["availablePoints"]
+                    emb = discord.Embed(
+                        title="Invite Verified — +1 Point",
+                        description=(
+                            f"{member.mention} joined using <@{inviter_id}>'s invite.\n"
+                            f"<@{inviter_id}> now has **`{pts}` Invite Points**."
+                        ),
+                        color=0x16A34A,
+                    )
+                    await post_invite_reward_log(self.guild_obj, emb)
+                elif outcome in ("fake", "rejoin") and inviter_id:
+                    reason_text = (
+                        f"account younger than {Config.INVITE_MIN_ACCOUNT_AGE_DAYS} days"
+                        if outcome == "fake"
+                        else "member already joined previously (re-join)"
+                    )
+                    emb = discord.Embed(
+                        title="Invite Filtered — +0 Points",
+                        description=(
+                            f"{member.mention} joined via <@{inviter_id}>, but no point was awarded "
+                            f"({reason_text})."
+                        ),
+                        color=0xF59E0B,
+                    )
+                    await post_invite_reward_log(self.guild_obj, emb)
+            except Exception as ex:
+                BotLogger.warn(f"Invite tracking error on join {member.id}: {ex}", False)
+
     async def on_member_remove(self, member: discord.Member):
         if not self.guild_obj or member.guild.id != self.guild_obj.id or member.bot:
             return
         await self._update_member_count()
 
+        if self.invite_manager:
+            try:
+                res = self.invite_manager.record_leave_event(
+                    guild_id=self.guild_obj.id,
+                    member_id=member.id,
+                )
+                if res:
+                    inviter_id = res["inviter_id"]
+                    pts = res["balance"]["availablePoints"]
+                    if res.get("was_available"):
+                        emb = discord.Embed(
+                            title="Invited Member Left — -1 Point",
+                            description=(
+                                f"{member.mention} left the server, deducting `1` unspent point from <@{inviter_id}>.\n"
+                                f"<@{inviter_id}> now has **`{pts}` Invite Points**."
+                            ),
+                            color=0xEF4444,
+                        )
+                        await post_invite_reward_log(self.guild_obj, emb)
+                    elif res.get("early_leave_after_spend"):
+                        BotLogger.warn(
+                            f"Early leave alert: member {member.id} left {res.get('hours_stayed', 0):.1f}h after join (already redeemed by inviter {inviter_id}).",
+                            True,
+                        )
+            except Exception as ex:
+                BotLogger.warn(f"Invite tracking error on leave {member.id}: {ex}", False)
+
     async def on_interaction(self, interaction: discord.Interaction):
         # Component interactions (buttons)
-        if interaction.type == discord.InteractionType.component and self.ticket_manager:
-            try:
-                await self.ticket_manager.handle_button_interaction(interaction)
-            except Exception as ex:
-                cid = interaction.data.get("custom_id") if interaction.data else "unknown"
-                BotLogger.error(f"Error handling button interaction '{cid}': {ex}", True)
+        if interaction.type == discord.InteractionType.component:
+            if self.invite_manager:
                 try:
-                    if not interaction.response.is_done():
-                        await interaction.response.send_message("❌ An error occurred processing this action.", ephemeral=True)
-                    else:
-                        await interaction.followup.send("❌ An error occurred processing this action.", ephemeral=True)
-                except Exception:
-                    pass
+                    if await handle_invite_button_interaction(interaction, self.invite_manager):
+                        return
+                except Exception as ex:
+                    cid = interaction.data.get("custom_id") if interaction.data else "unknown"
+                    BotLogger.error(f"Error handling invite button interaction '{cid}': {ex}", True)
+                    try:
+                        if not interaction.response.is_done():
+                            await interaction.response.send_message("❌ An error occurred processing this action.", ephemeral=True)
+                        else:
+                            await interaction.followup.send("❌ An error occurred processing this action.", ephemeral=True)
+                    except Exception:
+                        pass
+                    return
+            if self.ticket_manager:
+                try:
+                    await self.ticket_manager.handle_button_interaction(interaction)
+                except Exception as ex:
+                    cid = interaction.data.get("custom_id") if interaction.data else "unknown"
+                    BotLogger.error(f"Error handling button interaction '{cid}': {ex}", True)
+                    try:
+                        if not interaction.response.is_done():
+                            await interaction.response.send_message("❌ An error occurred processing this action.", ephemeral=True)
+                        else:
+                            await interaction.followup.send("❌ An error occurred processing this action.", ephemeral=True)
+                    except Exception:
+                        pass
 
 def main():
     BotLogger.rotate_active_logs()
@@ -245,6 +345,7 @@ def main():
     intents = discord.Intents.default()
     intents.members = True
     intents.presences = True
+    intents.invites = True
     intents.message_content = True
     intents.guild_messages = True
 

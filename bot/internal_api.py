@@ -569,8 +569,206 @@ async def start_internal_api(bot: discord.Client) -> Optional[web.AppRunner]:
         )
         return web.json_response({"ok": True, "messageId": str(msg.id)})
 
+    async def handle_invites_balance(request: web.Request) -> web.Response:
+        expected_secret = Config.INTERNAL_API_SECRET
+        if not expected_secret:
+            return web.json_response({"error": "INTERNAL_API_SECRET is not configured on bot"}, status=503)
+
+        provided_secret = request.headers.get("x-csky-internal-secret", "")
+        if not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+
+        discord_id_raw = (request.query.get("discordId") or "").strip()
+        if not re.fullmatch(r"\d{17,20}", discord_id_raw):
+            return web.json_response({"error": "Invalid discordId"}, status=400)
+
+        invite_manager = getattr(bot, "invite_manager", None)
+        if not invite_manager:
+            return web.json_response({"error": "Invite manager is not ready"}, status=503)
+
+        guild_id = Config.GUILD_ID or (getattr(getattr(bot, "guild_obj", None), "id", 0))
+        summary = invite_manager.get_user_summary(guild_id, int(discord_id_raw))
+        return web.json_response(summary)
+
+    async def handle_invites_spend(request: web.Request) -> web.Response:
+        expected_secret = Config.INTERNAL_API_SECRET
+        if not expected_secret:
+            return web.json_response({"error": "INTERNAL_API_SECRET is not configured on bot"}, status=503)
+
+        provided_secret = request.headers.get("x-csky-internal-secret", "")
+        if not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+
+        discord_id_raw = _clean_text(payload.get("discordId"), 30)
+        if not re.fullmatch(r"\d{17,20}", discord_id_raw):
+            return web.json_response({"error": "Invalid discordId"}, status=400)
+
+        try:
+            points = int(payload.get("points", 0))
+        except (TypeError, ValueError):
+            points = 0
+        if points <= 0:
+            return web.json_response({"error": "Positive integer points required"}, status=400)
+
+        invite_manager = getattr(bot, "invite_manager", None)
+        if not invite_manager:
+            return web.json_response({"error": "Invite manager is not ready"}, status=503)
+
+        guild_id = Config.GUILD_ID or (getattr(getattr(bot, "guild_obj", None), "id", 0))
+        try:
+            res = invite_manager.spend_points(
+                guild_id=guild_id,
+                discord_id=int(discord_id_raw),
+                points=points,
+                product_id=_clean_text(payload.get("productId"), 80) or "unknown",
+                product_slug=_clean_text(payload.get("productSlug"), 120) or "unknown",
+                product_title=_clean_text(payload.get("productTitle"), 150) or "Store Product",
+                source=_clean_text(payload.get("source"), 30) or "website",
+            )
+            return web.json_response(
+                {
+                    "ok": True,
+                    "claimId": res["claimId"],
+                    "pointsSpent": res["pointsSpent"],
+                    "remainingPoints": res["remainingPoints"],
+                }
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+    async def handle_invites_refund(request: web.Request) -> web.Response:
+        expected_secret = Config.INTERNAL_API_SECRET
+        if not expected_secret:
+            return web.json_response({"error": "INTERNAL_API_SECRET is not configured on bot"}, status=503)
+
+        provided_secret = request.headers.get("x-csky-internal-secret", "")
+        if not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+
+        claim_id = _clean_text(payload.get("claimId"), 80)
+        reason = _clean_text(payload.get("reason"), 120) or "rollback"
+        if not claim_id:
+            return web.json_response({"error": "claimId is required"}, status=400)
+
+        invite_manager = getattr(bot, "invite_manager", None)
+        if not invite_manager:
+            return web.json_response({"error": "Invite manager is not ready"}, status=503)
+
+        guild_id = Config.GUILD_ID or (getattr(getattr(bot, "guild_obj", None), "id", 0))
+        res = invite_manager.refund_claim(guild_id=guild_id, claim_id=claim_id, reason=reason)
+        return web.json_response({"ok": bool(res.get("refunded")), **res})
+
+    async def handle_invites_reset(request: web.Request) -> web.Response:
+        expected_secret = Config.INTERNAL_API_SECRET
+        if not expected_secret:
+            return web.json_response({"error": "INTERNAL_API_SECRET is not configured on bot"}, status=503)
+
+        provided_secret = request.headers.get("x-csky-internal-secret", "")
+        if not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+
+        discord_id_raw = _clean_text(payload.get("discordId"), 30)
+        if not re.fullmatch(r"\d{17,20}", discord_id_raw):
+            return web.json_response({"error": "Invalid discordId"}, status=400)
+
+        invite_manager = getattr(bot, "invite_manager", None)
+        if not invite_manager:
+            return web.json_response({"error": "Invite manager is not ready"}, status=503)
+
+        guild_id = Config.GUILD_ID or (getattr(getattr(bot, "guild_obj", None), "id", 0))
+        reason = _clean_text(payload.get("reason"), 160) or "API reset"
+        summary = invite_manager.reset_user(
+            guild_id=guild_id,
+            target_id=int(discord_id_raw),
+            actor_id=0,
+            reason=reason,
+        )
+        return web.json_response({"ok": True, **summary})
+
+    async def handle_invites_announce_claim(request: web.Request) -> web.Response:
+        expected_secret = Config.INTERNAL_API_SECRET
+        if not expected_secret:
+            return web.json_response({"error": "INTERNAL_API_SECRET is not configured on bot"}, status=503)
+
+        provided_secret = request.headers.get("x-csky-internal-secret", "")
+        if not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+
+        discord_id_raw = _clean_text(payload.get("discordId"), 30)
+        if not re.fullmatch(r"\d{17,20}", discord_id_raw):
+            return web.json_response({"error": "Invalid discordId"}, status=400)
+        discord_id = int(discord_id_raw)
+
+        invite_manager = getattr(bot, "invite_manager", None)
+        claim_id = _clean_text(payload.get("claimId"), 80)
+        order_number = _clean_text(payload.get("orderNumber"), 60) or "CSKY-REWARD"
+        license_key = _clean_text(payload.get("licenseKey"), 80)
+        if invite_manager and claim_id:
+            invite_manager.finalize_claim(
+                claim_id=claim_id,
+                order_number=order_number,
+                license_key=license_key,
+            )
+
+        guild = getattr(bot, "guild_obj", None)
+        from bot.commands.invites import (
+            CSKY_REWARDS_URL,
+            build_claim_announcement_embed,
+            grant_buyer_role_for_user,
+            post_invite_reward_log,
+        )
+
+        display_name = discord_id_raw
+        if guild:
+            member = guild.get_member(discord_id)
+            if member:
+                display_name = member.display_name
+            await grant_buyer_role_for_user(guild, discord_id)
+
+        embed, product_url = build_claim_announcement_embed(
+            discord_id=discord_id,
+            display_name=display_name,
+            product_title=_clean_text(payload.get("productTitle"), 150) or "Store Product",
+            product_slug=_clean_text(payload.get("productSlug"), 150),
+            order_number=order_number,
+            points_spent=int(payload.get("pointsSpent") or 0),
+            remaining_points=int(payload.get("remainingPoints") or 0),
+            product_image_url=_clean_text(payload.get("productImageUrl"), 500) or None,
+            source=_clean_text(payload.get("source"), 30) or "website",
+        )
+        view = discord.ui.View()
+        view.add_item(discord.ui.Button(style=discord.ButtonStyle.link, label="View Product", url=product_url))
+        view.add_item(discord.ui.Button(style=discord.ButtonStyle.link, label="Store Rewards", url=CSKY_REWARDS_URL))
+        msg = await post_invite_reward_log(guild, embed, view=view)
+        return web.json_response({"ok": True, "messageId": str(msg.id) if msg else None})
+
     app = web.Application()
     app.router.add_get("/health", health)
+    app.router.add_get("/internal/invites", handle_invites_balance)
+    app.router.add_post("/internal/invites/spend", handle_invites_spend)
+    app.router.add_post("/internal/invites/refund", handle_invites_refund)
+    app.router.add_post("/internal/invites/reset", handle_invites_reset)
+    app.router.add_post("/internal/invites/announce-claim", handle_invites_announce_claim)
     app.router.add_post("/internal/commission", handle_commission)
     app.router.add_post("/internal/purchase", handle_purchase)
     app.router.add_post("/internal/payment", handle_payment)

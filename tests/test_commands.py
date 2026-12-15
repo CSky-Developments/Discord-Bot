@@ -9,18 +9,21 @@ from bot.commands.order import setup_order_command
 from bot.commands.staffapp import setup_staffapp_command
 from bot.commands.links import setup_links_command
 from bot.commands.store import setup_store_command
+from bot.commands.invites import setup_invites_commands
+from bot.invites.manager import InviteManager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from bot.main import CSkyBot
 from bot.logger import BotLogger
 
 
-def test_all_commands_registration():
+def test_all_commands_registration(tmp_path):
     client = discord.Client(intents=discord.Intents.none())
     tree = app_commands.CommandTree(client)
     guild_target = discord.Object(id=1111724818614722690)
 
     ticket_mgr = MagicMock()
+    invite_mgr = InviteManager(db_path=str(tmp_path / "invites.db"))
 
     setup_ping_command(tree, guild_target)
     setup_embed_command(tree, guild_target)
@@ -29,6 +32,7 @@ def test_all_commands_registration():
     setup_staffapp_command(tree, guild_target)
     setup_links_command(tree, guild_target)
     setup_store_command(tree, guild_target)
+    setup_invites_commands(tree, guild_target, invite_mgr)
 
     commands = tree.get_commands(guild=guild_target)
     command_names = [cmd.name for cmd in commands]
@@ -36,6 +40,9 @@ def test_all_commands_registration():
     assert "ping" in command_names
     assert "embed" in command_names
     assert "invite" not in command_names
+    assert "invites" in command_names
+    assert "redeem" in command_names
+    assert "invites-admin" in command_names
     assert "ticket" in command_names
     assert "order" in command_names
     assert "plugin" not in command_names

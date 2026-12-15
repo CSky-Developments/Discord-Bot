@@ -22,6 +22,9 @@ class Config:
     REQUESTS_CHANNEL_ID: int = 0
     SALES_CHANNEL_ID: int = 0
     REVIEWS_CHANNEL_ID: int = 1112770875859673138
+    INVITE_REWARDS_CHANNEL_ID: int = 1582427012600037406
+    INVITE_MIN_ACCOUNT_AGE_DAYS: int = 14
+    INVITES_DB_PATH: str = "data/invites.db"
     INTERNAL_API_SECRET: str = ""
     INTERNAL_HTTP_PORT: int = 8080
     STORE_API_URL: str = "https://store.csky.dev"
@@ -63,6 +66,9 @@ class Config:
         cls.REQUESTS_CHANNEL_ID = cls._get_int(data, "Requests-Channel-ID", "REQUESTS_CHANNEL_ID", required=False)
         cls.SALES_CHANNEL_ID = cls._get_int(data, "Sales-Channel-ID", "SALES_CHANNEL_ID", required=False)
         cls.REVIEWS_CHANNEL_ID = cls._get_int(data, "Reviews-Channel-ID", "REVIEWS_CHANNEL_ID", required=False) or 1112770875859673138
+        cls.INVITE_REWARDS_CHANNEL_ID = cls._get_int(data, "Invite-Rewards-Channel-ID", "INVITE_REWARDS_CHANNEL_ID", required=False) or 1582427012600037406
+        cls.INVITE_MIN_ACCOUNT_AGE_DAYS = cls._get_int(data, "Invite-Min-Account-Age-Days", "INVITE_MIN_ACCOUNT_AGE_DAYS", required=False) or 14
+        cls.INVITES_DB_PATH = cls._get_str(data, "Invites-DB-Path", "INVITES_DB_PATH", required=False) or "data/invites.db"
         cls.INTERNAL_API_SECRET = cls._get_str(data, "Internal-API-Secret", "INTERNAL_API_SECRET", required=False)
         cls.INTERNAL_HTTP_PORT = cls._get_int(data, "Internal-HTTP-Port", "INTERNAL_HTTP_PORT", required=False) or 8080
         cls.STORE_API_URL = cls._get_str(data, "Store-API-URL", "STORE_API_URL", required=False) or "https://store.csky.dev"
