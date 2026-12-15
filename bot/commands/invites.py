@@ -216,22 +216,69 @@ def make_invites_embed(
     return embed
 
 
-def make_invite_panel_embed() -> discord.Embed:
+def make_invite_panel_embed(products: Optional[list[dict[str, Any]]] = None) -> discord.Embed:
     embed = discord.Embed(
-        title="CSky Invite Rewards",
+        title="✦ CSky Invite Rewards",
         url=CSKY_REWARDS_URL,
         description=(
-            "Earn **1 Invite Point** for every verified member you bring to **CSky Developments**, "
-            "then redeem free official plugin licenses linked directly to your `store.csky.dev` account.\n\n"
-            "**How it works:**\n"
-            "1. Create your personal server invite link.\n"
-            "2. Earn **1 Point** per unique member who stays in the server (anti-alt & rejoin checks apply).\n"
-            "3. Link your Discord on [store.csky.dev/rewards]("
-            f"{CSKY_REWARDS_URL}) and claim with `/redeem` or directly on the website!"
+            "Bring real members into **CSky Developments** to earn **Invite Points** and unlock "
+            "official Minecraft plugin licenses directly on your **[store.csky.dev](https://store.csky.dev/rewards)** account."
         ),
-        color=0x2563EB,
+        color=0x1A73E8,
     )
-    embed.set_footer(text="CSky Developments • Automated Store License Rewards", icon_url=FOOTER_ICON)
+    embed.set_author(
+        name="CSky Developments • Rewards Program",
+        url=CSKY_REWARDS_URL,
+        icon_url=FOOTER_ICON,
+    )
+    embed.set_thumbnail(url=FOOTER_ICON)
+    embed.add_field(
+        name="▸ How It Works",
+        value=(
+            "**1.** Share your personal Discord invite link with friends and server owners.\n"
+            "**2.** Earn **1 Invite Point** for every verified member who joins and stays.\n"
+            "**3.** Link your Discord at **[store.csky.dev/rewards](https://store.csky.dev/rewards)** and claim with `/redeem` or below."
+        ),
+        inline=False,
+    )
+
+    if products:
+        reward_lines = [
+            f"• **{p['title']}** — `{int(p['pointCost'])} {'pt' if int(p['pointCost']) == 1 else 'pts'}`"
+            for p in products[:6]
+            if int(p.get("pointCost", 0)) > 0
+        ]
+    else:
+        reward_lines = [
+            "• **ScoresSMP - Season 2** — `12 pts`",
+            "• **DeckCard SMP** — `10 pts`",
+            "• **Scores SMP | Ultimate** — `6 pts`",
+            "• **LoreSMP - Hardcore War** — `4 pts`",
+            "• **King's Crown SMP** — `1 pt`",
+        ]
+
+    embed.add_field(
+        name="▸ Reward Tiers",
+        value="\n".join(reward_lines),
+        inline=True,
+    )
+    embed.add_field(
+        name="▸ Verification Rules",
+        value=(
+            f"• Minimum account age: **{Config.INVITE_MIN_ACCOUNT_AGE_DAYS} days**\n"
+            "• Re-joins & self-invites blocked\n"
+            "• Leaving deducts unspent points\n"
+            "• Instant CLE v1 Store license"
+        ),
+        inline=True,
+    )
+    embed.add_field(
+        name="▸ Quick Commands",
+        value="`/invites` — Check your balance   •   `/redeem` — Claim a plugin   •   `store.csky.dev/rewards`",
+        inline=False,
+    )
+    embed.set_image(url="https://csky.dev/og-cover.png")
+    embed.set_footer(text="CSky Developments • store.csky.dev/rewards", icon_url=FOOTER_ICON)
     return embed
 
 
@@ -240,17 +287,22 @@ def make_invite_panel_view() -> discord.ui.View:
     view.add_item(
         discord.ui.Button(
             style=discord.ButtonStyle.primary,
-            label="Check My Points",
-            emoji="📊",
+            label="✦ Check My Points",
             custom_id="csky_invite_check",
         )
     )
     view.add_item(
         discord.ui.Button(
             style=discord.ButtonStyle.success,
-            label="Claim Free License",
-            emoji="🎁",
+            label="▸ Claim Free License",
             custom_id="csky_invite_claim",
+        )
+    )
+    view.add_item(
+        discord.ui.Button(
+            style=discord.ButtonStyle.secondary,
+            label="★ Leaderboard",
+            custom_id="csky_invite_leaderboard",
         )
     )
     view.add_item(
@@ -755,7 +807,9 @@ def setup_invites_commands(
         if not isinstance(target_ch, discord.TextChannel):
             await interaction.response.send_message("❌ Invite rewards channel not found.", ephemeral=True)
             return
-        msg = await target_ch.send(embed=make_invite_panel_embed(), view=make_invite_panel_view())
+        catalog = await fetch_store_rewards_catalog(interaction.user.id)
+        products = (catalog or {}).get("products")
+        msg = await target_ch.send(embed=make_invite_panel_embed(products), view=make_invite_panel_view())
         await interaction.response.send_message(
             f"✅ Invite Rewards panel posted in {target_ch.mention} (`{msg.id}`).",
             ephemeral=True,
