@@ -189,7 +189,7 @@ async def test_upgraded_invite_panel_embed_and_view():
     panel = make_invite_panel_embed()
     assert panel.title == "✦ CSky Invite Rewards"
     assert panel.color and panel.color.value == 0x1A73E8
-    assert panel.image and panel.image.url == "https://store.csky.dev/invite-rewards-banner.png"
+    assert panel.image and panel.image.url == "https://store.csky.dev/invite-rewards-banner.png?v=2"
     assert panel.thumbnail and panel.thumbnail.url
     assert len(panel.fields) == 2
     assert [f.name for f in panel.fields] == ["▸ How It Works", "▸ Rules & Commands"]

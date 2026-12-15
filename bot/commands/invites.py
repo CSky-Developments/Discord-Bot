@@ -249,7 +249,7 @@ def make_invite_panel_embed(products: Optional[list[dict[str, Any]]] = None) -> 
         ),
         inline=False,
     )
-    embed.set_image(url=f"{CSKY_STORE_URL}/invite-rewards-banner.png")
+    embed.set_image(url=f"{CSKY_STORE_URL}/invite-rewards-banner.png?v=2")
     embed.set_footer(text="CSky Developments • store.csky.dev/rewards", icon_url=FOOTER_ICON)
     return embed
 
