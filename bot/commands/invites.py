@@ -151,12 +151,31 @@ async def post_invite_reward_log(guild: Optional[discord.Guild], embed: discord.
         return None
 
 
+def _discord_ts_relative(iso_ts: Optional[str]) -> Optional[str]:
+    if not iso_ts:
+        return None
+    try:
+        from datetime import datetime, timezone
+
+        dt = datetime.fromisoformat(iso_ts)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return f"<t:{int(dt.timestamp())}:R>"
+    except Exception:
+        return None
+
+
 def make_invites_embed(
     target: discord.abc.User,
     summary: dict[str, Any],
     catalog: Optional[dict[str, Any]] = None,
 ) -> discord.Embed:
     pts = int(summary.get("availablePoints", 0))
+    pending = int(summary.get("pendingPoints", 0))
+    next_unlock_at = summary.get("nextUnlockAt")
+    cooldown_ends_at = summary.get("claimCooldownEndsAt")
+    stay_hours = int(summary.get("minStayHours", Config.INVITE_MIN_STAY_HOURS))
+    cooldown_hours = int(summary.get("claimCooldownHours", Config.INVITE_CLAIM_COOLDOWN_HOURS))
     verified = int(summary.get("verifiedInvites", 0))
     left = int(summary.get("leftInvites", 0))
     blocked = int(summary.get("fakeBlocked", 0)) + int(summary.get("rejoinBlocked", 0))
@@ -177,7 +196,10 @@ def make_invites_embed(
         color=0x16A34A if pts > 0 else 0x2563EB,
     )
     embed.set_thumbnail(url=target.display_avatar.url)
-    embed.add_field(name="Available Points", value=f"**`{pts}` Points**", inline=True)
+    avail_text = f"**`{pts}` Points**"
+    if pending > 0:
+        avail_text += f"\n⏳ `{pending}` pending ({stay_hours}h hold)"
+    embed.add_field(name="Available Points", value=avail_text, inline=True)
     embed.add_field(
         name="Store Account",
         value="✅ **Linked**" if linked else f"❌ [Link Discord]({CSKY_DISCORD_LINK_URL})",
@@ -193,6 +215,21 @@ def make_invites_embed(
     if bonus != 0:
         breakdown += f"\n• Bonus Adjustment: `{bonus:+d}`"
     embed.add_field(name="Invite Breakdown", value=breakdown, inline=False)
+
+    status_lines: list[str] = []
+    if pending > 0:
+        rel_unlock = _discord_ts_relative(next_unlock_at)
+        status_lines.append(
+            f"• **Pending Hold (`{stay_hours}h` stay):** `{pending}` invite(s)"
+            + (f" — next unlocks {rel_unlock}" if rel_unlock else "")
+        )
+    if cooldown_ends_at:
+        rel_cd = _discord_ts_relative(cooldown_ends_at)
+        status_lines.append(
+            f"• **Claim Cooldown (`{cooldown_hours}h`):** Next reward available {rel_cd or 'shortly'}"
+        )
+    if status_lines:
+        embed.add_field(name="Verification Hold & Cooldown", value="\n".join(status_lines), inline=False)
 
     if products:
         lines = []
@@ -211,7 +248,10 @@ def make_invites_embed(
         if lines:
             embed.add_field(name="Reward Catalog", value="\n".join(lines), inline=False)
 
-    embed.set_footer(text=f"Minimum Discord account age: {Config.INVITE_MIN_ACCOUNT_AGE_DAYS}d • Anti-alt protection active", icon_url=FOOTER_ICON)
+    embed.set_footer(
+        text=f"Min age: {Config.INVITE_MIN_ACCOUNT_AGE_DAYS}d • Hold: {stay_hours}h • Claim cooldown: {cooldown_hours}h",
+        icon_url=FOOTER_ICON,
+    )
     embed.timestamp = discord.utils.utcnow()
     return embed
 
@@ -244,7 +284,8 @@ def make_invite_panel_embed(products: Optional[list[dict[str, Any]]] = None) -> 
     embed.add_field(
         name="▸ Rules & Commands",
         value=(
-            f"• **{Config.INVITE_MIN_ACCOUNT_AGE_DAYS}+ day** accounts only  •  Alts & re-joins blocked  •  Leaving deducts unspent pts\n"
+            f"• **{Config.INVITE_MIN_ACCOUNT_AGE_DAYS}+ day** accounts  •  **{Config.INVITE_MIN_STAY_HOURS}h** stay hold  •  **{Config.INVITE_CLAIM_COOLDOWN_HOURS}h** claim cooldown\n"
+            "• Alts & re-joins blocked  •  Leaving deducts unspent pts\n"
             "• `/invites` — Check your balance  •  `/redeem` — Claim a plugin"
         ),
         inline=False,
@@ -463,6 +504,16 @@ async def show_claim_picker(interaction: discord.Interaction, invite_manager: In
         return
     summary = invite_manager.get_user_summary(interaction.guild.id, interaction.user.id)
     pts = int(summary["availablePoints"])
+    pending_pts = int(summary.get("pendingPoints", 0))
+    cooldown_ends = summary.get("claimCooldownEndsAt")
+    if cooldown_ends:
+        rel_cd = _discord_ts_relative(cooldown_ends)
+        await interaction.followup.send(
+            f"⏳ **Redemption Cooldown Active:** You can claim your next reward {rel_cd or 'shortly'}.",
+            ephemeral=True,
+        )
+        return
+
     catalog = await fetch_store_rewards_catalog(interaction.user.id)
     if catalog is None:
         await interaction.followup.send(
@@ -499,8 +550,11 @@ async def show_claim_picker(interaction: discord.Interaction, invite_manager: In
             )
 
     if not options:
+        pending_note = (
+            f" (`{pending_pts}` pending verification hold)" if pending_pts > 0 else ""
+        )
         await interaction.followup.send(
-            f"You currently have **`{pts}` Invite Points**.\n"
+            f"You currently have **`{pts}` Invite Points**{pending_note}.\n"
             f"Check `/invites` or visit [store.csky.dev/rewards]({CSKY_REWARDS_URL}) to see remaining points needed.",
             ephemeral=True,
         )
@@ -620,8 +674,11 @@ def setup_invites_commands(
         summary = invite_manager.get_user_summary(interaction.guild.id, target.id)
         catalog = await fetch_store_rewards_catalog(target.id)
         embed = make_invites_embed(target, summary, catalog)
-        view = _build_user_invites_view(summary, catalog) if is_self else None
-        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        if is_self:
+            view = _build_user_invites_view(summary, catalog)
+            await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        else:
+            await interaction.followup.send(embed=embed, ephemeral=True)
 
     @tree.command(
         name="redeem",
@@ -744,12 +801,15 @@ def setup_invites_commands(
             await interaction.response.send_message("❌ Staff permission required.", ephemeral=True)
             return
         info = invite_manager.inspect_user(interaction.guild.id, user.id)
+        cd_rel = _discord_ts_relative(info.get("claimCooldownEndsAt"))
+        cd_part = f" • **Cooldown Ends:** {cd_rel}" if cd_rel else ""
         embed = discord.Embed(
             title=f"Invite Audit — {user.display_name}",
             description=(
-                f"**Available:** `{info['availablePoints']} pts` • **Verified Joins:** `{info['verifiedInvites']}` • "
+                f"**Available:** `{info['availablePoints']} pts` • **Pending Hold:** `{info.get('pendingPoints', 0)} pts` • "
+                f"**Verified Joins:** `{info['verifiedInvites']}` • "
                 f"**Left:** `{info['leftInvites']}` • **Fake/Rejoin Blocked:** `{info['fakeBlocked']}/{info['rejoinBlocked']}` • "
-                f"**Spent:** `{info['spentPoints']}` • **Resets:** `{info['resetCount']}`"
+                f"**Spent:** `{info['spentPoints']}` • **Resets:** `{info['resetCount']}`{cd_part}"
             ),
             color=0x1A73E8,
         )

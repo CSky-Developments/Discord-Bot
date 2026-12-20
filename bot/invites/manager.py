@@ -7,7 +7,7 @@ import os
 import sqlite3
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 import discord
@@ -24,15 +24,57 @@ def _iso_now() -> str:
     return _utc_now().isoformat()
 
 
+def _parse_utc(ts: str) -> datetime:
+    dt = datetime.fromisoformat(ts)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _format_wait(seconds: int) -> str:
+    total_mins = max(1, (max(0, seconds) + 59) // 60)
+    hours, mins = divmod(total_mins, 60)
+    if hours > 0 and mins > 0:
+        return f"{hours}h {mins}m"
+    if hours > 0:
+        return f"{hours}h"
+    return f"{mins}m"
+
+
+class ClaimCooldownError(ValueError):
+    """Raised when a user tries to redeem while their claim cooldown is active."""
+
+    def __init__(self, message: str, ends_at: str, remaining_seconds: int):
+        super().__init__(message)
+        self.ends_at = ends_at
+        self.remaining_seconds = remaining_seconds
+
+
 class InviteManager:
     """Tracks Discord guild invites in SQLite with alt/rejoin/leave protections."""
 
-    def __init__(self, db_path: Optional[str] = None, min_account_age_days: Optional[int] = None):
+    def __init__(
+        self,
+        db_path: Optional[str] = None,
+        min_account_age_days: Optional[int] = None,
+        min_stay_hours: Optional[int] = None,
+        claim_cooldown_hours: Optional[int] = None,
+    ):
         self.db_path = db_path or Config.INVITES_DB_PATH or os.path.join("data", "invites.db")
         self.min_account_age_days = (
             min_account_age_days
             if min_account_age_days is not None
             else (Config.INVITE_MIN_ACCOUNT_AGE_DAYS or 14)
+        )
+        self.min_stay_hours = (
+            max(0, int(min_stay_hours))
+            if min_stay_hours is not None
+            else max(0, int(getattr(Config, "INVITE_MIN_STAY_HOURS", 24)))
+        )
+        self.claim_cooldown_hours = (
+            max(0, int(claim_cooldown_hours))
+            if claim_cooldown_hours is not None
+            else max(0, int(getattr(Config, "INVITE_CLAIM_COOLDOWN_HOURS", 24)))
         )
         parent = os.path.dirname(self.db_path)
         if parent:
@@ -61,11 +103,17 @@ class InviteManager:
                         fake_blocked INTEGER NOT NULL DEFAULT 0,
                         rejoin_blocked INTEGER NOT NULL DEFAULT 0,
                         reset_count INTEGER NOT NULL DEFAULT 0,
+                        cooldown_reset_at TEXT,
                         updated_at TEXT NOT NULL,
                         PRIMARY KEY (guild_id, user_id)
                     );
                     """
                 )
+                stat_cols = {
+                    r["name"] for r in conn.execute("PRAGMA table_info(inviter_stats);").fetchall()
+                }
+                if "cooldown_reset_at" not in stat_cols:
+                    conn.execute("ALTER TABLE inviter_stats ADD COLUMN cooldown_reset_at TEXT;")
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS invited_members (
@@ -406,23 +454,80 @@ class InviteManager:
             "balance": self.get_user_summary(guild_id, int(inv_id)),
         }
 
+    def _split_matured_rows(
+        self, avail_rows: list[sqlite3.Row], now: datetime
+    ) -> tuple[list[sqlite3.Row], list[datetime]]:
+        if self.min_stay_hours <= 0:
+            return list(avail_rows), []
+        cutoff = now - timedelta(hours=self.min_stay_hours)
+        matured: list[sqlite3.Row] = []
+        pending_unlocks: list[datetime] = []
+        for row in avail_rows:
+            try:
+                joined_dt = _parse_utc(row["joined_at"])
+            except Exception:
+                matured.append(row)
+                continue
+            if joined_dt <= cutoff:
+                matured.append(row)
+            else:
+                pending_unlocks.append(joined_dt + timedelta(hours=self.min_stay_hours))
+        return matured, pending_unlocks
+
+    def _get_active_claim_cooldown_end(
+        self,
+        conn: sqlite3.Connection,
+        g_id: str,
+        u_id: str,
+        cooldown_reset_at: Optional[str],
+        now: datetime,
+    ) -> Optional[datetime]:
+        if self.claim_cooldown_hours <= 0:
+            return None
+        row = conn.execute(
+            """
+            SELECT created_at FROM reward_claims
+            WHERE guild_id = ? AND discord_id = ? AND status IN ('completed', 'pending')
+            ORDER BY created_at DESC LIMIT 1;
+            """,
+            (g_id, u_id),
+        ).fetchone()
+        if not row or not row["created_at"]:
+            return None
+        try:
+            last_claim_dt = _parse_utc(row["created_at"])
+            if cooldown_reset_at and _parse_utc(cooldown_reset_at) >= last_claim_dt:
+                return None
+        except Exception:
+            return None
+        unlock_dt = last_claim_dt + timedelta(hours=self.claim_cooldown_hours)
+        return unlock_dt if unlock_dt > now else None
+
     def get_user_summary(self, guild_id: int, user_id: int) -> dict[str, Any]:
         g_id = str(guild_id)
         u_id = str(user_id)
+        now = _utc_now()
         with self._lock:
             conn = self._connect()
             try:
                 stats_row = conn.execute(
-                    "SELECT bonus_points, fake_blocked, rejoin_blocked, reset_count FROM inviter_stats WHERE guild_id = ? AND user_id = ?;",
+                    "SELECT bonus_points, fake_blocked, rejoin_blocked, reset_count, cooldown_reset_at FROM inviter_stats WHERE guild_id = ? AND user_id = ?;",
                     (g_id, u_id),
                 ).fetchone()
+                avail_rows = conn.execute(
+                    """
+                    SELECT member_id, joined_at
+                    FROM invited_members
+                    WHERE guild_id = ? AND inviter_id = ? AND credit_state = 'available'
+                    ORDER BY joined_at ASC;
+                    """,
+                    (g_id, u_id),
+                ).fetchall()
                 counts_row = conn.execute(
                     """
                     SELECT
                         COALESCE(SUM(CASE WHEN status = 'valid' THEN 1 ELSE 0 END), 0) AS total_valid,
-                        COALESCE(SUM(CASE WHEN credit_state = 'available' THEN 1 ELSE 0 END), 0) AS active_available,
                         COALESCE(SUM(CASE WHEN status = 'valid' AND credit_state = 'left' THEN 1 ELSE 0 END), 0) AS left_count,
-                        COALESCE(SUM(CASE WHEN credit_state = 'spent' THEN 1 ELSE 0 END), 0) AS spent_from_joins,
                         COALESCE(SUM(CASE WHEN status = 'fake' THEN 1 ELSE 0 END), 0) AS fake_rows
                     FROM invited_members
                     WHERE guild_id = ? AND inviter_id = ?;
@@ -446,6 +551,13 @@ class InviteManager:
                     """,
                     (g_id, u_id),
                 ).fetchall()
+                cooldown_end = self._get_active_claim_cooldown_end(
+                    conn,
+                    g_id,
+                    u_id,
+                    stats_row["cooldown_reset_at"] if stats_row else None,
+                    now,
+                )
             finally:
                 conn.close()
 
@@ -454,8 +566,11 @@ class InviteManager:
         rejoin_blocked = int(stats_row["rejoin_blocked"]) if stats_row else 0
         reset_count = int(stats_row["reset_count"]) if stats_row else 0
 
+        matured_rows, pending_unlocks = self._split_matured_rows(avail_rows, now)
         verified_invites = int(counts_row["total_valid"] or 0)
-        active_available = int(counts_row["active_available"] or 0)
+        active_available = len(matured_rows)
+        pending_points = len(pending_unlocks)
+        next_unlock_at = min(pending_unlocks).isoformat() if pending_unlocks else None
         left_invites = int(counts_row["left_count"] or 0)
         spent_points = int(claims_row["total_spent"] or 0)
         available_points = max(0, active_available + bonus_points)
@@ -464,6 +579,11 @@ class InviteManager:
             "discordId": u_id,
             "linkedToGuild": True,
             "availablePoints": available_points,
+            "pendingPoints": pending_points,
+            "nextUnlockAt": next_unlock_at,
+            "claimCooldownEndsAt": cooldown_end.isoformat() if cooldown_end else None,
+            "minStayHours": self.min_stay_hours,
+            "claimCooldownHours": self.claim_cooldown_hours,
             "verifiedInvites": verified_invites,
             "activeUnspentJoins": active_available,
             "leftInvites": left_invites,
@@ -503,6 +623,7 @@ class InviteManager:
         g_id = str(guild_id)
         u_id = str(discord_id)
         claim_id = str(uuid.uuid4())
+        now = _utc_now()
 
         with self._lock:
             conn = self._connect()
@@ -511,29 +632,50 @@ class InviteManager:
                 self._ensure_inviter_row(conn, g_id, u_id)
 
                 stats_row = conn.execute(
-                    "SELECT bonus_points FROM inviter_stats WHERE guild_id = ? AND user_id = ?;",
+                    "SELECT bonus_points, cooldown_reset_at FROM inviter_stats WHERE guild_id = ? AND user_id = ?;",
                     (g_id, u_id),
                 ).fetchone()
                 bonus_points = int(stats_row["bonus_points"]) if stats_row else 0
+                cooldown_end = self._get_active_claim_cooldown_end(
+                    conn,
+                    g_id,
+                    u_id,
+                    stats_row["cooldown_reset_at"] if stats_row else None,
+                    now,
+                )
+                if cooldown_end is not None:
+                    rem_sec = max(1, int((cooldown_end - now).total_seconds()))
+                    conn.execute("ROLLBACK;")
+                    raise ClaimCooldownError(
+                        f"Redemption cooldown active. Please wait {_format_wait(rem_sec)} before claiming another reward.",
+                        ends_at=cooldown_end.isoformat(),
+                        remaining_seconds=rem_sec,
+                    )
 
                 avail_rows = conn.execute(
                     """
-                    SELECT member_id FROM invited_members
+                    SELECT member_id, joined_at FROM invited_members
                     WHERE guild_id = ? AND inviter_id = ? AND credit_state = 'available'
                     ORDER BY joined_at ASC;
                     """,
                     (g_id, u_id),
                 ).fetchall()
 
-                available_total = max(0, len(avail_rows) + bonus_points)
+                matured_rows, pending_unlocks = self._split_matured_rows(avail_rows, now)
+                available_total = max(0, len(matured_rows) + bonus_points)
                 if available_total < points:
                     conn.execute("ROLLBACK;")
+                    if pending_unlocks and (available_total + len(pending_unlocks)) >= points:
+                        raise ValueError(
+                            f"Insufficient spendable Invite Points: {available_total} ready, "
+                            f"{len(pending_unlocks)} pending ({self.min_stay_hours}h verification hold); need {points}."
+                        )
                     raise ValueError(
                         f"Insufficient Invite Points: have {available_total}, need {points}."
                     )
 
-                take_from_rows = min(points, len(avail_rows))
-                spent_member_ids = [r["member_id"] for r in avail_rows[:take_from_rows]]
+                take_from_rows = min(points, len(matured_rows))
+                spent_member_ids = [r["member_id"] for r in matured_rows[:take_from_rows]]
                 spent_bonus = points - take_from_rows
 
                 if spent_member_ids:
@@ -691,10 +833,10 @@ class InviteManager:
                 conn.execute(
                     """
                     UPDATE inviter_stats
-                    SET bonus_points = 0, reset_count = reset_count + 1, updated_at = ?
+                    SET bonus_points = 0, reset_count = reset_count + 1, cooldown_reset_at = ?, updated_at = ?
                     WHERE guild_id = ? AND user_id = ?;
                     """,
-                    (_iso_now(), g_id, t_id),
+                    (_iso_now(), _iso_now(), g_id, t_id),
                 )
                 self._log_audit(conn, g_id, a_id, t_id, "admin_reset", -int(cur.rowcount or 0), reason)
                 conn.execute("COMMIT;")
@@ -771,35 +913,47 @@ class InviteManager:
 
     def get_leaderboard(self, guild_id: int, limit: int = 10) -> list[dict[str, Any]]:
         g_id = str(guild_id)
+        now = _utc_now()
+        cutoff = now - timedelta(hours=self.min_stay_hours) if self.min_stay_hours > 0 else None
         with self._lock:
             conn = self._connect()
             try:
-                rows = conn.execute(
-                    """
-                    SELECT
-                        u.user_id,
-                        u.bonus_points,
-                        COALESCE(SUM(CASE WHEN m.credit_state = 'available' THEN 1 ELSE 0 END), 0) AS active_avail,
-                        COALESCE(SUM(CASE WHEN m.status = 'valid' THEN 1 ELSE 0 END), 0) AS total_valid
-                    FROM inviter_stats u
-                    LEFT JOIN invited_members m
-                        ON u.guild_id = m.guild_id AND u.user_id = m.inviter_id
-                    WHERE u.guild_id = ?
-                    GROUP BY u.guild_id, u.user_id
-                    """,
+                user_rows = conn.execute(
+                    "SELECT user_id, bonus_points FROM inviter_stats WHERE guild_id = ?;",
+                    (g_id,),
+                ).fetchall()
+                member_rows = conn.execute(
+                    "SELECT inviter_id, status, credit_state, joined_at FROM invited_members WHERE guild_id = ?;",
                     (g_id,),
                 ).fetchall()
             finally:
                 conn.close()
 
+        matured_counts: dict[str, int] = {}
+        valid_counts: dict[str, int] = {}
+        for mr in member_rows:
+            inv_id = mr["inviter_id"]
+            if mr["status"] == "valid":
+                valid_counts[inv_id] = valid_counts.get(inv_id, 0) + 1
+            if mr["credit_state"] == "available":
+                is_matured = True
+                if cutoff is not None:
+                    try:
+                        is_matured = _parse_utc(mr["joined_at"]) <= cutoff
+                    except Exception:
+                        is_matured = True
+                if is_matured:
+                    matured_counts[inv_id] = matured_counts.get(inv_id, 0) + 1
+
         board = []
-        for r in rows:
-            pts = max(0, int(r["active_avail"] or 0) + int(r["bonus_points"] or 0))
-            total_valid = int(r["total_valid"] or 0)
+        for r in user_rows:
+            uid = r["user_id"]
+            pts = max(0, matured_counts.get(uid, 0) + int(r["bonus_points"] or 0))
+            total_valid = valid_counts.get(uid, 0)
             if pts > 0 or total_valid > 0:
                 board.append(
                     {
-                        "discordId": r["user_id"],
+                        "discordId": uid,
                         "availablePoints": pts,
                         "verifiedInvites": total_valid,
                     }

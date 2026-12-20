@@ -620,6 +620,8 @@ async def start_internal_api(bot: discord.Client) -> Optional[web.AppRunner]:
             return web.json_response({"error": "Invite manager is not ready"}, status=503)
 
         guild_id = Config.GUILD_ID or (getattr(getattr(bot, "guild_obj", None), "id", 0))
+        from bot.invites.manager import ClaimCooldownError
+
         try:
             res = invite_manager.spend_points(
                 guild_id=guild_id,
@@ -637,6 +639,15 @@ async def start_internal_api(bot: discord.Client) -> Optional[web.AppRunner]:
                     "pointsSpent": res["pointsSpent"],
                     "remainingPoints": res["remainingPoints"],
                 }
+            )
+        except ClaimCooldownError as exc:
+            return web.json_response(
+                {
+                    "error": str(exc),
+                    "code": "CLAIM_COOLDOWN",
+                    "cooldownEndsAt": exc.ends_at,
+                },
+                status=429,
             )
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)

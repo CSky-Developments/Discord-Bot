@@ -11,10 +11,11 @@ from bot.commands.invites import (
     make_invite_panel_embed,
     make_invite_panel_view,
     make_invites_embed,
+    setup_invites_commands,
 )
 from bot.config import Config
 from bot.internal_api import start_internal_api
-from bot.invites.manager import InviteManager
+from bot.invites.manager import ClaimCooldownError, InviteManager
 
 
 def _dt_days_ago(days: float) -> datetime:
@@ -23,7 +24,12 @@ def _dt_days_ago(days: float) -> datetime:
 
 def test_invite_tracking_anti_exploit_and_points_math(tmp_path):
     db_file = str(tmp_path / "invites.db")
-    mgr = InviteManager(db_path=db_file, min_account_age_days=14)
+    mgr = InviteManager(
+        db_path=db_file,
+        min_account_age_days=14,
+        min_stay_hours=0,
+        claim_cooldown_hours=0,
+    )
     guild_id = 1111724818614722690
     alice = 100000000000000001
 
@@ -114,7 +120,12 @@ def test_invite_tracking_anti_exploit_and_points_math(tmp_path):
 
 
 def test_spend_and_refund_rollback(tmp_path):
-    mgr = InviteManager(db_path=str(tmp_path / "invites.db"), min_account_age_days=14)
+    mgr = InviteManager(
+        db_path=str(tmp_path / "invites.db"),
+        min_account_age_days=14,
+        min_stay_hours=0,
+        claim_cooldown_hours=0,
+    )
     guild_id = 1111724818614722690
     bob = 500000000000000001
 
@@ -152,6 +163,11 @@ def test_invite_embeds_omit_usd_conversion_formula():
 
     summary = {
         "availablePoints": 15,
+        "pendingPoints": 2,
+        "nextUnlockAt": (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat(),
+        "claimCooldownEndsAt": (datetime.now(timezone.utc) + timedelta(hours=20)).isoformat(),
+        "minStayHours": 24,
+        "claimCooldownHours": 24,
         "verifiedInvites": 15,
         "leftInvites": 0,
         "fakeBlocked": 1,
@@ -205,7 +221,12 @@ async def test_upgraded_invite_panel_embed_and_view():
 
 @pytest.mark.asyncio
 async def test_internal_invite_endpoints_auth_spend_refund_reset(tmp_path):
-    mgr = InviteManager(db_path=str(tmp_path / "invites.db"), min_account_age_days=14)
+    mgr = InviteManager(
+        db_path=str(tmp_path / "invites.db"),
+        min_account_age_days=14,
+        min_stay_hours=0,
+        claim_cooldown_hours=0,
+    )
     guild_id = 1111724818614722690
     user_id = 777777777777777777
     for i in range(1, 5):
@@ -269,3 +290,150 @@ async def test_internal_invite_endpoints_auth_spend_refund_reset(tmp_path):
     finally:
         Config.INTERNAL_API_SECRET = orig_secret
         Config.GUILD_ID = orig_guild
+
+
+@pytest.mark.asyncio
+async def test_invite_maturation_hold_and_claim_cooldown(tmp_path):
+    mgr = InviteManager(
+        db_path=str(tmp_path / "invites_cd.db"),
+        min_account_age_days=14,
+        min_stay_hours=24,
+        claim_cooldown_hours=24,
+    )
+    guild_id = 1111724818614722690
+    user_id = 910000000000000001
+
+    # Fresh valid invite stays in 24h pending hold and cannot be spent yet
+    mgr.record_join_event(
+        guild_id=guild_id,
+        member_id=920000000000000001,
+        member_created_at=_dt_days_ago(60),
+        inviter_id=user_id,
+        invite_code="fresh",
+    )
+    summary_fresh = mgr.get_user_summary(guild_id, user_id)
+    assert summary_fresh["availablePoints"] == 0
+    assert summary_fresh["pendingPoints"] == 1
+    assert summary_fresh["nextUnlockAt"] is not None
+
+    with pytest.raises(ValueError, match="verification hold"):
+        mgr.spend_points(
+            guild_id=guild_id,
+            discord_id=user_id,
+            points=1,
+            product_id="p1",
+            product_slug="kings-crown-smp",
+            product_title="King's Crown SMP",
+            source="discord",
+        )
+
+    # Member leaving during 24h hold clears pending point cleanly
+    mgr.record_leave_event(guild_id=guild_id, member_id=920000000000000001)
+    assert mgr.get_user_summary(guild_id, user_id)["pendingPoints"] == 0
+
+    # Matured joins (>24h ago) become immediately spendable
+    for i in range(1, 5):
+        mgr.record_join_event(
+            guild_id=guild_id,
+            member_id=930000000000000000 + i,
+            member_created_at=_dt_days_ago(90),
+            inviter_id=user_id,
+            invite_code="old",
+            joined_at=_dt_days_ago(2),
+        )
+    assert mgr.get_user_summary(guild_id, user_id)["availablePoints"] == 4
+
+    # First claim succeeds and triggers 24h claim cooldown
+    first_claim = mgr.spend_points(
+        guild_id=guild_id,
+        discord_id=user_id,
+        points=2,
+        product_id="p1",
+        product_slug="kings-crown-smp",
+        product_title="King's Crown SMP",
+        source="website",
+    )
+    mgr.finalize_claim(
+        claim_id=first_claim["claimId"],
+        order_number="CSKY-GIFT-001",
+        license_key="CSKY-1111",
+    )
+    assert mgr.get_user_summary(guild_id, user_id)["claimCooldownEndsAt"] is not None
+
+    # Second claim immediately after is blocked by ClaimCooldownError + HTTP 429 on internal API
+    with pytest.raises(ClaimCooldownError):
+        mgr.spend_points(
+            guild_id=guild_id,
+            discord_id=user_id,
+            points=2,
+            product_id="p2",
+            product_slug="loresmp",
+            product_title="LoreSMP",
+            source="discord",
+        )
+
+    bot = MagicMock()
+    bot.guild_obj = MagicMock(id=guild_id)
+    bot.invite_manager = mgr
+    orig_secret = Config.INTERNAL_API_SECRET
+    orig_guild = Config.GUILD_ID
+    Config.INTERNAL_API_SECRET = "test-secret-cd"
+    Config.GUILD_ID = guild_id
+    try:
+        with patch("bot.internal_api.web.TCPSite") as mock_site:
+            mock_site.return_value.start = AsyncMock()
+            runner = await start_internal_api(bot)
+
+        from aiohttp.test_utils import TestClient, TestServer
+
+        async with TestClient(TestServer(runner.app)) as client:
+            res_429 = await client.post(
+                "/internal/invites/spend",
+                headers={"x-csky-internal-secret": "test-secret-cd"},
+                json={"discordId": str(user_id), "points": 2, "productId": "p2", "productSlug": "lore", "productTitle": "LoreSMP"},
+            )
+            assert res_429.status == 429
+            body = await res_429.json()
+            assert body["code"] == "CLAIM_COOLDOWN"
+            assert body["cooldownEndsAt"]
+    finally:
+        Config.INTERNAL_API_SECRET = orig_secret
+        Config.GUILD_ID = orig_guild
+
+    # Admin reset clears cooldown as well as unspent points
+    after_reset = mgr.reset_user(guild_id=guild_id, target_id=user_id, actor_id=999, reason="clear")
+    assert after_reset["availablePoints"] == 0
+    assert after_reset["claimCooldownEndsAt"] is None
+
+
+@pytest.mark.asyncio
+async def test_invites_command_other_member_omits_none_view(tmp_path):
+    client = discord.Client(intents=discord.Intents.none())
+    tree = discord.app_commands.CommandTree(client)
+    guild_obj = discord.Object(id=1111724818614722690)
+    mgr = InviteManager(db_path=str(tmp_path / "invites_cmd.db"))
+    setup_invites_commands(tree, guild_obj, mgr)
+
+    invites_cmd = tree.get_command("invites", guild=guild_obj)
+    assert invites_cmd is not None
+
+    caller = MagicMock(spec=discord.Member)
+    caller.id = 111111111111111111
+    target = MagicMock(spec=discord.Member)
+    target.id = 222222222222222222
+    target.display_name = "OtherMember"
+    target.display_avatar = MagicMock(url="https://cdn.discordapp.com/embed/avatars/1.png")
+
+    interaction = MagicMock(spec=discord.Interaction)
+    interaction.guild = MagicMock(id=1111724818614722690)
+    interaction.user = caller
+    interaction.response = MagicMock(defer=AsyncMock())
+    interaction.followup = MagicMock(send=AsyncMock())
+
+    with patch("bot.commands.invites.fetch_store_rewards_catalog", new=AsyncMock(return_value={"linked": False, "products": []})):
+        await invites_cmd.callback(interaction, user=target)
+
+    interaction.followup.send.assert_awaited_once()
+    kwargs = interaction.followup.send.await_args.kwargs
+    assert "view" not in kwargs
+    assert kwargs["ephemeral"] is True

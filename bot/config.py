@@ -24,6 +24,8 @@ class Config:
     REVIEWS_CHANNEL_ID: int = 1112770875859673138
     INVITE_REWARDS_CHANNEL_ID: int = 1582427012600037406
     INVITE_MIN_ACCOUNT_AGE_DAYS: int = 14
+    INVITE_MIN_STAY_HOURS: int = 24
+    INVITE_CLAIM_COOLDOWN_HOURS: int = 24
     INVITES_DB_PATH: str = "data/invites.db"
     INTERNAL_API_SECRET: str = ""
     INTERNAL_HTTP_PORT: int = 8080
@@ -68,6 +70,25 @@ class Config:
         cls.REVIEWS_CHANNEL_ID = cls._get_int(data, "Reviews-Channel-ID", "REVIEWS_CHANNEL_ID", required=False) or 1112770875859673138
         cls.INVITE_REWARDS_CHANNEL_ID = cls._get_int(data, "Invite-Rewards-Channel-ID", "INVITE_REWARDS_CHANNEL_ID", required=False) or 1582427012600037406
         cls.INVITE_MIN_ACCOUNT_AGE_DAYS = cls._get_int(data, "Invite-Min-Account-Age-Days", "INVITE_MIN_ACCOUNT_AGE_DAYS", required=False) or 14
+        stay_str = cls._get_str(data, "Invite-Min-Stay-Hours", "INVITE_MIN_STAY_HOURS", required=False)
+        if stay_str:
+            try:
+                cls.INVITE_MIN_STAY_HOURS = max(0, int(stay_str))
+            except ValueError:
+                print(f"[ERROR] Config value for 'INVITE_MIN_STAY_HOURS'/'Invite-Min-Stay-Hours' must be an integer, got '{stay_str}'", file=sys.stderr)
+                sys.exit(1)
+        else:
+            cls.INVITE_MIN_STAY_HOURS = 24
+
+        cd_str = cls._get_str(data, "Invite-Claim-Cooldown-Hours", "INVITE_CLAIM_COOLDOWN_HOURS", required=False)
+        if cd_str:
+            try:
+                cls.INVITE_CLAIM_COOLDOWN_HOURS = max(0, int(cd_str))
+            except ValueError:
+                print(f"[ERROR] Config value for 'INVITE_CLAIM_COOLDOWN_HOURS'/'Invite-Claim-Cooldown-Hours' must be an integer, got '{cd_str}'", file=sys.stderr)
+                sys.exit(1)
+        else:
+            cls.INVITE_CLAIM_COOLDOWN_HOURS = 24
         cls.INVITES_DB_PATH = cls._get_str(data, "Invites-DB-Path", "INVITES_DB_PATH", required=False) or "data/invites.db"
         cls.INTERNAL_API_SECRET = cls._get_str(data, "Internal-API-Secret", "INTERNAL_API_SECRET", required=False)
         cls.INTERNAL_HTTP_PORT = cls._get_int(data, "Internal-HTTP-Port", "INTERNAL_HTTP_PORT", required=False) or 8080
