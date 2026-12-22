@@ -242,14 +242,34 @@ class CSkyBot(discord.Client):
                 res = await self.invite_manager.handle_member_join(member)
                 outcome = res.get("outcome")
                 inviter_id = res.get("inviter_id")
+                safe_display = discord.utils.escape_markdown(member.display_name)
+                member_label = (
+                    f"**{safe_display}** (`@{member.name}`)"
+                    if member.display_name != member.name
+                    else f"**{safe_display}**"
+                )
                 if outcome == "valid" and inviter_id:
-                    pts = res["balance"]["availablePoints"]
+                    bal = res["balance"]
+                    pts = int(bal["availablePoints"])
+                    pending = int(bal.get("pendingPoints", 0))
+                    stay_hours = int(bal.get("minStayHours", Config.INVITE_MIN_STAY_HOURS))
+                    pts_word = "Invite Point" if pts == 1 else "Invite Points"
+                    if stay_hours > 0:
+                        emb_title = f"Invite Recorded — {stay_hours}h Verification Hold"
+                        emb_desc = (
+                            f"{member_label} joined using <@{inviter_id}>'s invite.\n"
+                            f"<@{inviter_id}> has **`{pts}` {pts_word}** ready and **`{pending}` pending** "
+                            f"(unlocks after {stay_hours}h stay)."
+                        )
+                    else:
+                        emb_title = "Invite Verified — +1 Point"
+                        emb_desc = (
+                            f"{member_label} joined using <@{inviter_id}>'s invite.\n"
+                            f"<@{inviter_id}> now has **`{pts}` {pts_word}**."
+                        )
                     emb = discord.Embed(
-                        title="Invite Verified — +1 Point",
-                        description=(
-                            f"{member.mention} joined using <@{inviter_id}>'s invite.\n"
-                            f"<@{inviter_id}> now has **`{pts}` Invite Points**."
-                        ),
+                        title=emb_title,
+                        description=emb_desc,
                         color=0x16A34A,
                     )
                     await post_invite_reward_log(self.guild_obj, emb)
@@ -262,7 +282,7 @@ class CSkyBot(discord.Client):
                     emb = discord.Embed(
                         title="Invite Filtered — +0 Points",
                         description=(
-                            f"{member.mention} joined via <@{inviter_id}>, but no point was awarded "
+                            f"{member_label} joined via <@{inviter_id}>, but no point was awarded "
                             f"({reason_text})."
                         ),
                         color=0xF59E0B,
@@ -284,13 +304,20 @@ class CSkyBot(discord.Client):
                 )
                 if res:
                     inviter_id = res["inviter_id"]
-                    pts = res["balance"]["availablePoints"]
+                    pts = int(res["balance"]["availablePoints"])
+                    pts_word = "Invite Point" if pts == 1 else "Invite Points"
+                    safe_display = discord.utils.escape_markdown(member.display_name)
+                    member_label = (
+                        f"**{safe_display}** (`@{member.name}`)"
+                        if member.display_name != member.name
+                        else f"**{safe_display}**"
+                    )
                     if res.get("was_available"):
                         emb = discord.Embed(
                             title="Invited Member Left — -1 Point",
                             description=(
-                                f"{member.mention} left the server, deducting `1` unspent point from <@{inviter_id}>.\n"
-                                f"<@{inviter_id}> now has **`{pts}` Invite Points**."
+                                f"{member_label} left the server, deducting `1` unspent point from <@{inviter_id}>.\n"
+                                f"<@{inviter_id}> now has **`{pts}` {pts_word}**."
                             ),
                             color=0xEF4444,
                         )
